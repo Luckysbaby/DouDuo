@@ -1,0 +1,59 @@
+# DouDuo 云端编译：不用 Mac，用 GitHub Actions 的 macOS runner。
+# 云端只负责编译出未签名 IPA；签名永远在本地做，不要把 Apple ID
+# 密码或证书写进 workflow。Fork 保持公开时 macOS runner 免费；
+# 私有仓库的 macOS 分钟有限且按 10 倍计费。
+# InstaBox / LiveTerminal 等 Linux 云电脑装不了 Xcode，不要用它们编译。
+name: ios-build
+on:
+  push:
+    branches: [quote-reply]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 27 (iOS 26 SDK)
+        run: |
+          ls /Applications/ | grep -i xcode || true
+          if [ -d /Applications/Xcode_27.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.app
+          elif [ -d /Applications/Xcode.app ]; then
+            sudo xcode-select -s /Applications/Xcode.app
+          else
+            echo "No Xcode found on this runner" && exit 1
+          fi
+          xcodebuild -version
+          # 必须有 iOS 26 SDK；没有就直接失败，不要把项目改成低版本目标硬凑。
+          xcodebuild -showsdks | grep -i "iphoneos" || (echo "iOS SDK not found" && exit 1)
+
+      - name: List schemes (diagnostics for first run)
+        run: xcodebuild -list -project DouDuo.xcodeproj || true
+
+      - name: Fetch VLCKit
+        # VLCKit 二进制不在仓库里，缺了它编译必然在链接阶段失败。
+        run: bash scripts/fetch-vlckit.sh
+
+      - name: Build unsigned
+        run: |
+          xcodebuild -project DouDuo.xcodeproj \
+            -scheme DouDuo -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build/DD build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          APP=$(ls -d build/DD/Build/Products/Release-iphoneos/*.app | head -n 1)
+          echo "App bundle: $APP"
+          cp -R "$APP" Payload/
+          zip -r DouDuo-unsigned.ipa Payload
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: DouDuo-unsigned
+          path: DouDuo-unsigned.ipa
