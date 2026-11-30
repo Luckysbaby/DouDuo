@@ -781,7 +781,11 @@ struct DYMessagesScreen: View {
             }
             Button("取消", role: .cancel) { deletingConversation = nil }
         } message: { Text("会话将从消息列表移除。") }
-        .alert("删除这条消息？", isPresented: Binding(get: { deletingMessageToken != nil }, set: { if !$0 { deletingMessageToken = nil } })) {
+        .alert("要怎么处理这条消息？", isPresented: Binding(get: { deletingMessageToken != nil }, set: { if !$0 { deletingMessageToken = nil } })) {
+            Button("引用回复") {
+                if let token = deletingMessageToken { Task { await replyChatMessage(token) } }
+                deletingMessageToken = nil
+            }
             Button("删除", role: .destructive) {
                 if let token = deletingMessageToken { Task { await deleteChatMessage(token) } }
                 deletingMessageToken = nil
@@ -1334,6 +1338,13 @@ struct DYMessagesScreen: View {
         guard let web = chatModel.web else { actionError = "聊天页还没准备好"; return }
         let result = await DYChatWebBridge.deleteMessage(token: token, web: web)
         if let failure = result?.failure ?? (result == nil ? "删除没有完成，请稍后重试" : nil) { actionError = failure }
+    }
+
+    /// 引用回复聊天里的一条消息：交给抖音网页自己的「回复」，等引用条出现才算成功。
+    private func replyChatMessage(_ token: String) async {
+        guard let web = chatModel.web else { actionError = "聊天页还没准备好"; return }
+        let result = await DYChatWebBridge.replyMessage(token: token, web: web)
+        if let failure = result?.failure ?? (result == nil ? "引用回复没有完成，请稍后重试" : nil) { actionError = failure }
     }
 
     private func changeConversation(_ row: DYConversationRow, action: DYChatWebBridge.Action) async {
