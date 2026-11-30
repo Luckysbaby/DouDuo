@@ -116,6 +116,87 @@ extension DYChatWebBridge {
       if (el.isConnected) el.removeAttribute('data-dd-msg-target');
     }
     """#
+
+    enum MessageReply: String {
+        case ok
+        case gone
+        case noReply = "no-reply"
+        case scope
+        case quoteBarNotShown = "quote-bar-not-shown"
+
+        /// 失败时给用户看的话；成功为 nil
+        var failure: String? {
+            switch self {
+            case .ok: nil
+            case .gone: "这条消息已经不在页面上了，请重新长按"
+            case .noReply: "没找到回复，请再长按一次"
+            case .scope: "账号变了，没有引用回复"
+            case .quoteBarNotShown: "回复没有生效，请重试"
+            }
+        }
+    }
+
+    /// 引用回复长按时打了记号的那条消息。token 来自聊天页脚本发来的 msg-menu 消息。
+    static func replyMessage(token: String, web: WKWebView) async -> MessageReply? {
+        guard !token.isEmpty, token.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" }) else { return nil }
+        let raw = try? await web.callAsyncJavaScript(helpersJS + replyMessageJS, arguments: ["token": token], contentWorld: .page)
+        let result = (raw as? String).flatMap(MessageReply.init(rawValue:))
+        DYLiveModel.log("DDSEND chat-message-reply result=\(result?.rawValue ?? "nil")")
+        return result
+    }
+
+    static let replyMessageJS = #"""
+    const el = document.querySelector('[data-dd-msg-target="' + token + '"]');
+    if (!el || !el.isConnected) return 'gone';
+    const label = e => (e.textContent || '').trim();
+    // 操作条上的「回复」：文字正好是「回复」的叶子节点，且不是会话列表的菜单
+    const leaves = () => [...document.querySelectorAll('div,span,button')]
+      .filter(e => e.childElementCount === 0 && label(e) === '回复'
+        && !e.closest('[class*="ConversationItemMenu"],[data-e2e="conversation-item"]'));
+    const clickable = e => {
+      for (let n = e, d = 0; n && d < 4; n = n.parentElement, d++) {
+        if (typeof props(n)?.onClick === 'function') return n;
+      }
+      return null;
+    };
+    // 引用条是否出现：输入框上方出现文字正好是「回复消息」的可见区域
+    // （截图确认：第一行「回复消息」，第二行如「张张自喜：[分享视频]」）。
+    // TODO(实测)：第一次真机联调时确认这行文字的容器，文字匹配是兜底。
+    const quoteBarShown = () => [...document.querySelectorAll('div,span')]
+      .some(e => label(e) === '回复消息' && e.offsetParent !== null);
+    const before = new Set(leaves());
+    const scope = window.__ddAccountScope || '';
+    let result = 'quote-bar-not-shown';
+    try {
+      invoke(el, 'onContextMenu');
+      let target = null;
+      for (let i = 0; i < 20 && !target; i++) {
+        await sleep(80);
+        for (const leaf of leaves()) {
+          if (before.has(leaf)) continue;
+          const c = clickable(leaf);
+          if (c) { target = c; break; }
+        }
+      }
+      if (!target) { result = 'no-reply'; }
+      else if ((window.__ddAccountScope || '') !== scope) { result = 'scope'; }
+      else if (!el.isConnected) { result = 'gone'; }
+      else {
+        invoke(target);
+        for (let i = 0; i < 20; i++) {
+          await sleep(100);
+          if (quoteBarShown()) { result = 'ok'; break; }
+        }
+      }
+    } finally {
+      // 只在失败时点一下空白处收起菜单；成功时不点，避免干扰已出现的引用条。
+      if (result !== 'ok') {
+        try { document.body.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); } catch (e) {}
+      }
+      if (el.isConnected) el.removeAttribute('data-dd-msg-target');
+    }
+    return result;
+    """#
 }
 
 /// 私信里点图片：不再让网页弹它自己的看大图层
