@@ -1,8 +1,14 @@
-# DouDuo 云端编译：不用 Mac，用 GitHub Actions 的 macOS runner。
+# DouDuo 云端编译：不用 Mac，用 GitHub Actions 的 xcode-27 runner。
 # 云端只负责编译出未签名 IPA；签名永远在本地做，不要把 Apple ID
 # 密码或证书写进 workflow。Fork 保持公开时 macOS runner 免费；
 # 私有仓库的 macOS 分钟有限且按 10 倍计费。
 # InstaBox / LiveTerminal 等 Linux 云电脑装不了 Xcode，不要用它们编译。
+#
+# 为什么不用 macos-latest：2026-12-01 第 4 次构建证实，macos-latest
+# 镜像里最高只有 Xcode 26.6（iOS 26.5 SDK），而 DouDuo 代码用了
+# Xcode 27 SDK 才有的 SwiftUI API（ContentBuilder、toolbarVerticalBehavior、
+# DeviceHinge、onHingeChange、GeometryProxy.reservedRegions 等），
+# 用 26.6 编会报 72 个编译错误。xcode-27 镜像自带 Xcode 27.x。
 name: ios-build
 on:
   push:
@@ -11,22 +17,22 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Xcode 27 (iOS 26 SDK)
+      - name: Select newest Xcode 27
         run: |
           ls /Applications/ | grep -i xcode || true
-          if [ -d /Applications/Xcode_27.app ]; then
-            sudo xcode-select -s /Applications/Xcode_27.app
-          elif [ -d /Applications/Xcode.app ]; then
-            sudo xcode-select -s /Applications/Xcode.app
-          else
-            echo "No Xcode found on this runner" && exit 1
+          # 优先用最新的 Xcode 27.x（27.2、27.1、27.0……），不要回退到 Xcode 26。
+          XCODE_APP=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$XCODE_APP" ]; then
+            echo "No Xcode 27 found on this runner" && exit 1
           fi
+          echo "Using $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP"
           xcodebuild -version
-          # 必须有 iOS 26 SDK；没有就直接失败，不要把项目改成低版本目标硬凑。
+          # 必须有 iOS 26+ SDK；没有就直接失败，不要把项目改成低版本目标硬凑。
           xcodebuild -showsdks | grep -i "iphoneos" || (echo "iOS SDK not found" && exit 1)
 
       - name: List schemes (diagnostics for first run)
