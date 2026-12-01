@@ -23,6 +23,7 @@ struct DYSettingsScreen: View {
     @AppStorage("douyin_danmaku_v1") private var danmakuEnabled = true
     @AppStorage(DYDanmakuPolicy.densityKey) private var density = DYDanmakuPolicy.Density.standard.rawValue
     @AppStorage(DYDMNotificationSettings.notifyKey) private var dmNotifications = true
+    @AppStorage("douduo_native_chat_ui_v1") private var nativeChat = false
     @AppStorage("douyin_wide_landscape_v1") private var landscapeOnly = false
     @AppStorage("douyin_portrait_mix_v1") private var portraitMix = false
     @AppStorage(DYVideoQuality.wifiKey) private var wifiQuality = DYVideoQuality.auto.rawValue
@@ -144,6 +145,10 @@ struct DYSettingsScreen: View {
                     DDSettingRow(icon: "bell.badge.fill", tint: .red, title: "应用内私信通知", subtitle: "App 内收到私信时顶部弹横幅") {
                         Toggle("应用内私信通知", isOn: $dmNotifications).labelsHidden().tint(accent)
                             .accessibilityIdentifier("settings.dm.notify")
+                    }
+                    DDSettingRow(icon: "bubble.left.and.bubble.right.fill", tint: .blue, title: "原生私信界面", subtitle: "关掉后私信用网页版，可以长按引用回复") {
+                        Toggle("原生私信界面", isOn: $nativeChat).labelsHidden().tint(accent)
+                            .accessibilityIdentifier("settings.dm.native")
                     }
                 } header: { Text("私信") }
 
