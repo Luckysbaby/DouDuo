@@ -181,6 +181,7 @@ struct DYFollowMetadataCache {
     init(ttl: TimeInterval) {
         self.ttl = ttl   
     }
+
     mutating func store(_ items: [DYFollowMetadata], now: Date) {
         guard !items.isEmpty else { return }
         self.items = items
