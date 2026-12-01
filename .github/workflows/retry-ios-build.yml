@@ -1,0 +1,114 @@
+# 自动重跑 DouDuo iOS 构建：只处理“没分到 Mac 机器”的失败。
+#
+# 背景：2026-12-01 凌晨，ios-build 在 quote-reply 分支上连失败 3 次，
+# 每次都是 GitHub 15 分钟后取消、一个步骤都没跑、没有 IPA。
+# 这是 GitHub macOS arm64 容量问题，不是代码问题；换 macos-15 也救不了
+# （有项目 pin 到 macos-15 后又连着取消 8 次），官方认可的办法就是重跑。
+# 手动重跑要 Xiao 守着电脑点，这个 workflow 让 GitHub 自己每半小时检查一次，
+# 只有确认是“没分到机器”才重跑；一旦构建真的跑起来、哪怕编译报错，就停手等人看。
+#
+# 怎么用（需 Xiao 点头后由 Jewel 经 Chrome 网页编辑器加到 fork 的 main 分支，
+# 不能加在 quote-reply 分支：定时任务只在默认分支上跑）：
+#   1. 在 Luckysbaby/DouDuo 的 main 分支新建 .github/workflows/retry-ios-build.yml，
+#      把本文件内容贴进去，提交。
+#   2. 之后不用管：它每小时 07 分和 37 分检查一次（避开整点高峰）。
+#   3. 一旦某次重跑分到了机器、构建开始跑，这个 workflow 就不再碰它；
+#      构建成功出 IPA，或编译报错，都由人来处理。
+#   4. 上限 8 次尝试（含已手动跑过的 3 次），到顶自动停，不会无限循环。
+#   5. 删掉这个文件就能停掉自动重跑。
+#
+# 未 100% 核实、第一次跑时要看日志确认的两点：
+#   - `gh run rerun --failed` 是否覆盖“被取消”（cancelled）的 job；
+#     脚本里失败时会自动改成整 run 重跑 `gh run rerun` 作为后备。
+#   - GitHub Actions 的 job id 是否等于 check run id（据 lesstep 文章是的，
+#     annotation 才能按 job id 查到）；脚本里查不到 annotation 就当作“不是容量问题”，
+#     宁可不重跑，也不错重跑。
+#
+# 费用：跑在 ubuntu-latest 上，公开仓库免费；被取消的重跑不占 macOS 分钟，
+# 只有真正分到机器开始编译的那次才计费（公开仓库 macOS 标准 runner 免费）。
+name: retry-ios-build
+
+on:
+  schedule:
+    # 每小时 07 分和 37 分，避开整点高峰（整点是 GitHub 高负载时段）
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry ios-build only when no macOS runner was acquired
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: Luckysbaby/DouDuo
+          BRANCH: quote-reply
+          WORKFLOW_FILE: ios-build.yml
+          MAX_ATTEMPTS: 8
+        run: |
+          set -euo pipefail
+
+          # 1. 取 quote-reply 上最近一次 ios-build 运行
+          RUN_JSON=$(gh api "repos/$REPO/actions/workflows/$WORKFLOW_FILE/runs?branch=$BRANCH&per_page=1" --jq '.workflow_runs[0]')
+          RUN_ID=$(echo "$RUN_JSON" | jq -r '.id')
+          STATUS=$(echo "$RUN_JSON" | jq -r '.status')
+          CONCLUSION=$(echo "$RUN_JSON" | jq -r '.conclusion')
+          HEAD_SHA=$(echo "$RUN_JSON" | jq -r '.head_sha')
+          ATTEMPT=$(echo "$RUN_JSON" | jq -r '.run_attempt')
+          echo "Latest run: $RUN_ID status=$STATUS conclusion=$CONCLUSION attempt=$ATTEMPT head=$HEAD_SHA"
+
+          # 还在跑就别碰
+          if [ "$STATUS" != "completed" ]; then
+            echo "Run still $STATUS, nothing to do."
+            exit 0
+          fi
+
+          # 成功了就停；只有失败/取消才考虑重跑
+          if [ "$CONCLUSION" != "failure" ] && [ "$CONCLUSION" != "cancelled" ]; then
+            echo "Conclusion is $CONCLUSION, nothing to do."
+            exit 0
+          fi
+
+          # 2. 只重跑当前分支头的运行；分支已推新提交时不碰旧运行
+          BRANCH_SHA=$(gh api "repos/$REPO/branches/$BRANCH" --jq '.commit.sha')
+          if [ "$HEAD_SHA" != "$BRANCH_SHA" ]; then
+            echo "Run head $HEAD_SHA is not current branch head $BRANCH_SHA, not retrying."
+            exit 0
+          fi
+
+          # 3. 到达尝试上限就停
+          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "Already at attempt $ATTEMPT (max $MAX_ATTEMPTS), stopping. Needs a human."
+            exit 0
+          fi
+
+          # 4. 逐个检查失败的 job：必须“没跑任何步骤 + annotation 写明没分到机器”
+          #    只要有一个 job 真跑起来过（比如编译报错、VLCKit 拉取失败），就一律不重跑。
+          NOT_ACQUIRED=0
+          REAL_FAILURE=0
+          for JOB_ID in $(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=20" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id'); do
+            JOB_JSON=$(gh api "repos/$REPO/actions/jobs/$JOB_ID" --jq '{runner_name, steps: (.steps | length)}')
+            STEPS=$(echo "$JOB_JSON" | jq -r '.steps')
+            ANNOTATIONS=$(gh api "repos/$REPO/check-runs/$JOB_ID/annotations" --jq '.[].message' 2>/dev/null || echo "")
+            echo "Job $JOB_ID: steps=$STEPS annotations: $ANNOTATIONS"
+            if [ "$STEPS" = "0" ] && echo "$ANNOTATIONS" | grep -q "was not acquired by Runner"; then
+              NOT_ACQUIRED=$((NOT_ACQUIRED + 1))
+            else
+              REAL_FAILURE=$((REAL_FAILURE + 1))
+            fi
+          done
+          echo "Not-acquired jobs: $NOT_ACQUIRED, real-failure jobs: $REAL_FAILURE"
+
+          if [ "$NOT_ACQUIRED" = "0" ] || [ "$REAL_FAILURE" != "0" ]; then
+            echo "Not a pure runner-capacity failure, leaving it for a human."
+            exit 0
+          fi
+
+          # 5. 只有纯容量失败才重跑
+          echo "Pure runner-capacity failure on attempt $ATTEMPT, re-running failed jobs..."
+          gh run rerun "$RUN_ID" --failed -R "$REPO" || gh run rerun "$RUN_ID" -R "$REPO"
+          echo "Re-run triggered."
