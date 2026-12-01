@@ -6,7 +6,8 @@ import SwiftUI
 enum DYNativeChat {
     static var enabled: Bool {
         if let v = UserDefaults.standard.object(forKey: "douduo_native_chat_ui_v1") as? Bool { return v }
-        return DYNative.enabled
+        // 本分支默认用网页版私信（原生界面里长按没有菜单，引用回复用不了）；设置里可再打开。
+        return false
     }
 }
 
