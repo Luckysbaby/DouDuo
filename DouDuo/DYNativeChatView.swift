@@ -297,7 +297,7 @@ struct DYNativeChatView: View {
             Button { onReply(m, quoteLabel(m, mine: mine)) } label: { Label("回复", systemImage: "arrowshape.turn.up.left") }
                 .accessibilityIdentifier("douyin.messages.chat.reply")
         }
-        if case .text(lett) = m.body {
+        if case  .text(let t) = m.body {
             Button { UIPasteboard.general.string = t } label: { Label("复制", systemImage: "doc.on.doc") }
         }
     }
