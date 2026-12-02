@@ -1771,7 +1771,7 @@ struct DYMessagesScreen: View {
                         }
                     },
                     onProfile: row.kind == 1 && !(row.sec ?? "").isEmpty
-                        ? { chatAuthor = .init(name: row.name, avatar: row.avatar, secUid: row.sec) } : nil,)
+                        ? { chatAuthor = .init(name: row.name, avatar: row.avatar, secUid: row.sec) } : nil,
             onReply: composer.isConnected(to: navigation.chatID)
                     ? { m, label in Task { await composer.reply(to: String(m.serverID), label: label) } } : nil)
                     .task { await DYEmojiStore.shared.load(bridge: bridge) }
