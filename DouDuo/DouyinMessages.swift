@@ -910,8 +910,12 @@ struct DYMessagesScreen: View {
         .dyPhotoViewer($photo)
         .fullScreenCover(item: $videoPlay) { p in
             // 信息里点开的分享视频：一关掉就把它的声音彻底收掉（见 DYListPlayer.hardStopOnDismiss）
-            DYListPlayer(bridge: bridge, title: p.item.desc.isEmpty ? "视频" : p.item.desc,
-                         items: [p.item], start: 0, onAuthor: { _ in }, hardStopOnDismiss: true)
+            if p.items.isEmpty {
+                DYListPlayer(bridge: bridge, title: p.item.desc.isEmpty ? "视频" : p.item.desc,
+                             items: [p.item], start: 0, onAuthor: { _ in }, hardStopOnDismiss: true)
+            } else {
+                DYChatWorkPlayer(bridge: bridge, play: p, chat: nativeChat)
+            }
         }
         .sheet(item: $chatAuthor) { author in
             NavigationStack {
@@ -1453,8 +1457,14 @@ struct DYMessagesScreen: View {
         Task { @MainActor in
             do {
                 let item = try await bridge.awemeDetail(id)
-                videoPlay = DYMessagePlay(item: item)
-                DYLiveModel.log("DDMSGVIDEO jump \(id) via=native kind=\(item.images.isEmpty ? "video" : "gallery\(item.images.count)")")
+                var items = nativeChat.sharedWorkCards
+                if let i = items.firstIndex(where: { $0.id == id }) {
+                    items[i] = item
+                    videoPlay = DYMessagePlay(item: item, items: items, start: i)
+                } else {
+                    videoPlay = DYMessagePlay(item: item)
+                }
+                DYLiveModel.log("DDMSGVIDEO jump \(id) via=native kind=\(item.images.isEmpty ? "video" : "gallery\(item.images.count)") list=\(items.count)")
             } catch {
                 DYLiveModel.log("DDMSGVIDEO detail fail \(id): \(error.localizedDescription)")
             }
@@ -4063,13 +4073,20 @@ struct DYForwardOfficialScreen: View {
     }
     func applyPicker() {
         pickerApply?.cancel()
-        guard let style = pickerStyle, !fullPage else { return }
-        pickerApply = Task { [weak self] in
-            for attempt in 0..<20 {
-                guard let self, !Task.isCancelled, let web = self.web else { return }
+        guard let style = pickerStyle, let web, !fullPage else { return }
+        let generation = navigationGeneration, work = expectedID
+        pickerApply = Task { [weak self, weak web] in
+            // 网页容器可能先出现，好友行稍后才填入；独立等到网页完成，不依赖缓存扫描回调。
+            let maxAttempts = 80
+            for attempt in 0..<maxAttempts {
+                guard let self, !Task.isCancelled, let web, self.web === web,
+                      self.navigationGeneration == generation, self.expectedID == work,
+                      web.url?.lastPathComponent == work else { return }
                 let n = (try? await web.callAsyncJavaScript("return window.__ddPicker ? window.__ddPicker.apply(cfg) : -1;",
                                                              arguments: ["cfg": style], contentWorld: .page) as? Int) ?? -2
-                if n > 0 || attempt == 19 { DYLiveModel.log("DDPICK apply n=\(n) attempt=\(attempt)") }
+                guard !Task.isCancelled, self.web === web, self.navigationGeneration == generation,
+                      self.expectedID == work, web.url?.lastPathComponent == work else { return }
+                if n > 0 || attempt == maxAttempts - 1 { DYLiveModel.log("DDPICK apply n=\(n) attempt=\(attempt)") }
                 if n > 0 { self.pickerReady = true; return }
                 try? await Task.sleep(for: .milliseconds(300))
             }
@@ -4188,6 +4205,7 @@ struct DYForwardOfficialScreen: View {
         DYLiveModel.log("DDFORWARD open-start work=\(work.suffix(6)) web=\(web != nil) inWindow=\(web?.window != nil) url=\(web?.url?.path ?? "-") scope=\(account.isEmpty ? "empty" : "ok") cache=\(DYPeopleCache.shared.scope == account)")
         opening = Task { [weak self] in
             var lastState = ""
+            var startedPicker = false
             for round in 0..<80 {
                 guard !Task.isCancelled, let self, let web = self.web,
                       self.navigationGeneration == generation, self.accountScope == account, self.expectedID == work else {
@@ -4212,11 +4230,17 @@ struct DYForwardOfficialScreen: View {
                    let state = response["state"], state == "ready" || state == "login" {
                     guard !Task.isCancelled, self.navigationGeneration == generation, self.accountScope == account, self.expectedID == work else { return }
                     if self.nativeOnly {
+                        guard web.url?.lastPathComponent == work else { return }
                         if state == "login" {
                             DYLiveModel.log("DDFORWARD native login-required")
                             self.readyForSend = false; self.loginRequired = true; self.loading = false
                             self.message = self.contacts.isEmpty ? "登录抖音后显示可转发的朋友" : "已显示朋友缓存，登录抖音后可转发"
                             return
+                        }
+                        // 网页直接显示好友行，不需要等待原生缓存扫描或回执组件就绪。
+                        if !startedPicker {
+                            startedPicker = true
+                            self.applyPicker()
                         }
                         let json = try? await web.callAsyncJavaScript("return JSON.stringify(window.__ddNativeForward.read(expected, true));", arguments: ["expected": work], contentWorld: .page) as? String
                         let parsed = json.flatMap { $0.data(using: .utf8) }.flatMap { try? JSONDecoder().decode(Snapshot.self, from: $0) }
@@ -4241,8 +4265,9 @@ struct DYForwardOfficialScreen: View {
                             if let revision = snapshot.revision {
                                 _ = try? await web.callAsyncJavaScript("return window.__ddNativeForward.ack(revision);", arguments: ["revision": revision], contentWorld: .page)
                             }
+                            guard !Task.isCancelled, self.navigationGeneration == generation, self.accountScope == account, self.expectedID == work else { return }
                             self.captchaAsked = false
-                            self.applyPicker()
+                            if !self.pickerReady { self.applyPicker() }
                             DYLiveModel.log("DDFORWARD native-contacts=\(self.contacts.count) groups=\(self.contacts.filter { $0.kind == 2 }.count) changed=\(snapshot.items.count) webGroups=\(snapshot.items.filter { $0.kind == 2 }.count) removed=\(snapshot.removed?.count ?? 0)")
                             return
                         }
@@ -4695,6 +4720,82 @@ private struct DYMessagePlay: Identifiable {
     let id = UUID()
     let item: DYAweme
     var focus: DYCommentFocus? = nil
+    var items: [DYAweme] = []
+    var start: Int = 0
+}
+
+private struct DYChatWorkPlayer: View {
+    let bridge: DouyinBridge
+    let play: DYMessagePlay
+    @ObservedObject var chat: DYNativeChatModel
+    @State private var playback: DYListPlayback
+    @State private var resolved: Set<String>
+    @State private var failed: Set<String> = []
+    @State private var toast: String?
+
+    init(bridge: DouyinBridge, play: DYMessagePlay, chat: DYNativeChatModel) {
+        self.bridge = bridge
+        self.play = play
+        self.chat = chat
+        _playback = State(initialValue: DYListPlayback(items: play.items, start: play.start))
+        _resolved = State(initialValue: Set(play.items.filter { $0.play != nil || !$0.images.isEmpty }.map(\.id)))
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            DYListPlayer(bridge: bridge, title: "聊天视频", playback: playback,
+                         loadOlder: { await loadOlderCards() },
+                         onAuthor: { _ in }, hardStopOnDismiss: true)
+            if let toast {
+                Text(toast).font(.footnote.weight(.medium)).foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Capsule().fill(.black.opacity(0.62)))
+                    .padding(.top, 60)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: playback.currentID) { _, new in
+            if let new { resolveAround(new) }
+        }
+        .onAppear { if let id = playback.currentID { resolveAround(id) } }
+    }
+
+    @MainActor private func resolveAround(_ id: String) {
+        guard let i = playback.items.firstIndex(where: { $0.id == id }) else { return }
+        for j in max(0, i - 1)...min(playback.items.count - 1, i + 1) {
+            resolve(playback.items[j].id)
+        }
+    }
+
+    @MainActor private func resolve(_ id: String) {
+        guard !resolved.contains(id), !failed.contains(id) else { return }
+        resolved.insert(id)
+        Task {
+            do {
+                let item = try await bridge.awemeDetail(id)
+                if let i = playback.items.firstIndex(where: { $0.id == id }) { playback.items[i] = item }
+            } catch {
+                resolved.remove(id)
+                failed.insert(id)
+                if playback.currentID == id { showToast("视频不可用") }
+                DYLiveModel.log("DDMSGVIDEO resolve fail \(id): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @MainActor private func loadOlderCards() async -> [DYAweme] {
+        let known = Set(playback.items.map(\.id))
+        await chat.loadOlder()
+        return chat.sharedWorkCards.filter { !known.contains($0.id) }
+    }
+
+    @MainActor private func showToast(_ text: String) {
+        toast = text
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if toast == text { toast = nil }
+        }
+    }
 }
 
 extension DYMessagesScreen {

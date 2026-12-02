@@ -213,9 +213,9 @@ final class DYLiveModel: ObservableObject {
     private var startedAt = ProcessInfo.processInfo.systemUptime
     private var streamGeneration = UUID()
     private let lifecycleID = UUID()
-    private var visible = false
+    private var visible = false { didSet { syncScreenAwake() } }
     /// 前后台过渡已经开始。重复回调不能再改策略，也不能再重连一次。
-    private var suspended = false
+    private var suspended = false { didSet { syncScreenAwake() } }
     /// 后台声音关闭时，这次进后台已经停掉媒体。回前台必须重开，不能复用。
     private var stoppedForBackground = false
     /// 这次离开前台的墙钟时间。不用会在睡眠中停住的 systemUptime。
@@ -752,6 +752,11 @@ final class DYLiveModel: ObservableObject {
             userMuted: muted,
             backgroundSound: backgroundSoundEnabled,
             interrupted: audioInterrupted)
+    }
+
+    /// 直播间在前台出画时保持屏幕常亮
+    private func syncScreenAwake() {
+        DDScreenAwake.set(lifecycleID, awake: visible && !suspended)
     }
 
     private func suspendForBackground() {
@@ -1540,6 +1545,8 @@ struct DYLiveFeed: View {
     @StateObject private var chat = DYLiveChat()
     @State private var draft = ""
     @State private var sending = false
+    /// 输入框还没连上时先排队的文字：连通后自动发出去，不用让用户干等 15 秒再打一遍
+    @State private var queuedSend: String?
     /// 表情面板（跟官网直播间输入框的「小表情」一样：点一下把 [名称] 插进输入框）
     @State private var emojiOpen = false
     @State private var sendError: String?
@@ -1740,7 +1747,7 @@ struct DYLiveFeed: View {
         }
         .onChange(of: model.currentID) { _, id in
             if let id, scrollID != id { scrollID = id }
-            draft = ""; sendError = nil; inputFocused = false
+            draft = ""; sendError = nil; inputFocused = false; queuedSend = nil
             presentCurrentRoom()
             model.warmNeighbors()
             if !model.isFollowedVisit, !model.isFollowedCatalog, let id, let i = model.rooms.firstIndex(where: { $0.id == id }), i >= model.rooms.count - 3 {
@@ -1754,12 +1761,31 @@ struct DYLiveFeed: View {
                 return
             }
             if chat.loadedRoom == id { return }
-            // 预览预热：停留 1.5 秒才加载，快速上下翻台不会每间都开一次评论网页。
+            // 预览预热：官网页面渲染输入框要十几秒，停留 0.7 秒没翻走就先开起来，
+            // 但快速上下翻台不会每间都开一次评论网页。
             if !model.entered {
-                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
                 guard !Task.isCancelled, id == chatTarget else { return }
             }
             chat.open(id)
+        }
+        .onChange(of: chat.composer) { _, state in
+            switch state {
+            case .ready:
+                // 排队的那句话：连通后自动发出，用户不用重新打字
+                guard let queued = queuedSend else { return }
+                queuedSend = nil
+                if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = queued }
+                sendComment()
+            case .loginRequired:
+                if queuedSend != nil { queuedSend = nil; sendError = "直播发言需要先登录" }
+            case .loading, .unavailable:
+                break
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            // 从网页版登录回来：隐藏页还停在登录墙，重载一次才会渲染输入框
+            if chat.composer == .loginRequired { chat.refresh() }
         }
         .onChange(of: model.entered) { _, entered in
             if entered { dismissPreviewOverlays() }
@@ -2388,11 +2414,12 @@ struct DYLiveFeed: View {
             HStack(spacing: 8) {
                 // 官方同款：表情按钮在输入框里面右侧
                 HStack(spacing: 4) {
-                    TextField(chat.composerReady ? "说点什么…" : "评论区连接中…", text: $draft)
+                    TextField(composerHint, text: $draft)
                         .font(.subheadline).foregroundStyle(.primary).focused($inputFocused)
                         .submitLabel(.send).onSubmit(sendComment)
                         .accessibilityIdentifier("live.chat.input")
                         .onChange(of: inputFocused) { _, focused in if focused { emojiOpen = false } }
+                        .onChange(of: draft) { _, text in if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { queuedSend = nil } }
                     Button {
                         inputFocused = false
                         withAnimation(.easeOut(duration: 0.2)) { emojiOpen.toggle() }
@@ -2407,17 +2434,57 @@ struct DYLiveFeed: View {
                 .padding(.leading, 14).padding(.trailing, 4).frame(height: 44).ddMediaGlassCapsule()
                 if !draft.isEmpty {
                     Button(action: sendComment) {
-                        if sending { ProgressView() } else { Text(chat.composerReady ? "发送" : "连接中").font(.subheadline.weight(.semibold)) }
-                    }.disabled(sending || !chat.composerReady).accessibilityIdentifier("live.chat.send")
+                        if sending { ProgressView() } else { Text(sendLabel).font(.subheadline.weight(.semibold)) }
+                    }.disabled(sending || isSendBlocked).accessibilityIdentifier("live.chat.send")
                 }
             }
         }
     }
 
+    /// 输入框提示：登录墙 / 禁言 / 加载中要分开说，不能一律显示「连接中」
+    private var composerHint: String {
+        if chat.canSendNatively { return "说点什么…" }
+        switch chat.composer {
+        case .ready: return "说点什么…"
+        case .loading: return "评论区连接中…（可以先把话打完）"
+        case .loginRequired: return "登录后才能发言"
+        case .unavailable: return "当前直播间不能发言"
+        }
+    }
+
+    /// 登录墙和发言限制时按钮置灰；只是还在加载时允许点，点了排队自动发
+    private var isSendBlocked: Bool {
+        if chat.canSendNatively { return false }
+        switch chat.composer {
+        case .loginRequired, .unavailable: return true
+        case .loading, .ready: return false
+        }
+    }
+
+    private var sendLabel: String { queuedSend != nil ? "待发送" : "发送" }
+
     private func sendComment() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !sending else { return }
-        guard chatRoom != nil, chat.composerReady else { sendError = "评论区连接中，稍后再试"; return }
+        guard chatRoom != nil else { sendError = "评论区连接中，稍后再试"; return }
+        if !chat.canSendNatively {
+            switch chat.composer {
+            case .loginRequired:
+                sendError = "直播发言需要先登录"
+                onWeb(DouyinWeb.home)
+                return
+            case .unavailable(let note):
+                sendError = note
+                return
+            case .loading:
+                queuedSend = text
+                sendError = nil
+                return
+            case .ready:
+                break
+            }
+        }
+        queuedSend = nil
         sending = true
         let target = chatRoom, submittedDraft = draft
         Task {
